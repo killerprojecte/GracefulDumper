@@ -1,9 +1,14 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io};
 
-use il2cpp::vm::Il2cppDomain;
+use il2cpp::vm::{Il2cppClass, Il2cppDomain, Il2cppMethod};
+
+use crate::{discovery::Discovery, reflection};
 
 pub struct TypeCache {
     pub type_map: BTreeMap<usize, CachedType>,
+    pub unknown_field_set: usize,
+    pub coded_input_stream: Il2cppClass,
+    pub input_constructor: Il2cppMethod,
 }
 
 #[derive(PartialEq)]
@@ -27,84 +32,41 @@ pub enum CachedType {
 }
 
 impl TypeCache {
-    pub fn init(domain: &Il2cppDomain) -> Self {
+    pub fn init(domain: &Il2cppDomain, discovered: &Discovery) -> io::Result<Self> {
         use CachedType::*;
-        let corlib = domain.assembly_open("mscorlib.dll").image();
-        let protobuf_lib = domain.assembly_open("Protobuf.dll").image();
-
-        TypeCache {
-            type_map: BTreeMap::from([
-                (
-                    corlib.get_class_by_name("System", "Object").unwrap().0 as usize,
-                    Object,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Boolean").unwrap().0 as usize,
-                    Boolean,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Byte").unwrap().0 as usize,
-                    Byte,
-                ),
-                (
-                    corlib.get_class_by_name("System", "SByte").unwrap().0 as usize,
-                    SByte,
-                ),
-                (
-                    corlib.get_class_by_name("System", "UInt16").unwrap().0 as usize,
-                    UInt16,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Int16").unwrap().0 as usize,
-                    Int16,
-                ),
-                (
-                    corlib.get_class_by_name("System", "UInt32").unwrap().0 as usize,
-                    UInt32,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Int32").unwrap().0 as usize,
-                    Int32,
-                ),
-                (
-                    corlib.get_class_by_name("System", "UInt64").unwrap().0 as usize,
-                    UInt64,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Int64").unwrap().0 as usize,
-                    Int64,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Single").unwrap().0 as usize,
-                    Single,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Double").unwrap().0 as usize,
-                    Double,
-                ),
-                (
-                    corlib.get_class_by_name("System", "String").unwrap().0 as usize,
-                    String,
-                ),
-                (
-                    corlib.get_class_by_name("System", "Enum").unwrap().0 as usize,
-                    Enum,
-                ),
-                (
-                    protobuf_lib
-                        .get_class_by_name("", super::BYTE_STRING)
-                        .unwrap()
-                        .0 as usize,
-                    ByteString,
-                ),
-                (
-                    protobuf_lib
-                        .get_class_by_name("", super::PROTOBUF_ANY)
-                        .unwrap()
-                        .0 as usize,
-                    Any,
-                ),
-            ]),
+        let corlib = reflection::image(domain, "mscorlib.dll")?;
+        let mut type_map = BTreeMap::new();
+        for (name, kind) in [
+            ("Object", Object),
+            ("Boolean", Boolean),
+            ("Byte", Byte),
+            ("SByte", SByte),
+            ("UInt16", UInt16),
+            ("Int16", Int16),
+            ("UInt32", UInt32),
+            ("Int32", Int32),
+            ("UInt64", UInt64),
+            ("Int64", Int64),
+            ("Single", Single),
+            ("Double", Double),
+            ("String", String),
+            ("Enum", Enum),
+        ] {
+            let class = corlib.get_class_by_name("System", name).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("protobuf discovery: missing mscorlib System.{name}"),
+                )
+            })?;
+            type_map.insert(class.0 as usize, kind);
         }
+        type_map.insert(discovered.byte_string, ByteString);
+        type_map.insert(discovered.any, Any);
+        Ok(Self {
+            type_map,
+            unknown_field_set: discovered.unknown_field_set,
+            coded_input_stream: Il2cppClass(discovered.coded_input_stream as *const u8),
+            input_constructor: Il2cppMethod(discovered.input_constructor as *const u8),
+        })
     }
 }

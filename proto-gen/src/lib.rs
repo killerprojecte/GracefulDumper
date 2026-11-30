@@ -1,27 +1,17 @@
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    io,
-};
+use std::{borrow::Cow, collections::BTreeMap, io};
 
 use cache::{CachedType, TypeCache};
-use il2cpp::{vm::*};
+use il2cpp::vm::*;
 use output::{Enum, Field, FieldComment, Message, Oneof, ProtoFile};
 use util::{
     pack_wire_tag, WIRE_TYPE_I32, WIRE_TYPE_I64, WIRE_TYPE_LENGTH_PREFIXED, WIRE_TYPE_VAR_INT,
 };
 
 mod cache;
+mod discovery;
 mod output;
+mod reflection;
 mod util;
-
-// Names
-const CODED_INPUT_STREAM: &str = "PPPHCHDBPKE";
-const MERGE_FROM: &str = "NNMIABKFEOJ";
-const GET_CMD_ID: &str = "DKHALDDAFFC";
-const UNKNOWN_FIELD_SET: &str = "EGLPLOHEAEL";
-const BYTE_STRING: &str = "IKNGGHOCDBF";
-const PROTOBUF_ANY: &str = "MODDNDNMHFM";
 
 struct TrackedValues<'tc> {
     type_cache: &'tc TypeCache,
@@ -65,7 +55,9 @@ impl<'tc> TrackedValues<'tc> {
         // dump initial values
         let mut values = Vec::with_capacity(object.class().fields().len());
         for field in object.class().fields() {
-            if field.is_instance() && field.il2cpp_type().name() != UNKNOWN_FIELD_SET {
+            if field.is_instance()
+                && field.il2cpp_type().to_class().0 as usize != tc.unknown_field_set
+            {
                 values.push((field.offset(), Self::fetch_value(tc, field, object)));
             }
         }
@@ -128,7 +120,9 @@ impl<'tc> TrackedValues<'tc> {
     pub fn detect_changes_and_update(&mut self, object: &Il2cppObject) -> Vec<u32> {
         let mut changed_offsets = Vec::new();
         for field in object.class().fields() {
-            if field.is_instance() && field.il2cpp_type().name() != UNKNOWN_FIELD_SET {
+            if field.is_instance()
+                && field.il2cpp_type().to_class().0 as usize != self.type_cache.unknown_field_set
+            {
                 let value = Self::fetch_value(&self.type_cache, field, object);
                 if value != self.get_saved_value(field.offset()) {
                     changed_offsets.push(field.offset());
@@ -158,23 +152,24 @@ impl<'tc> TrackedValues<'tc> {
 }
 
 unsafe fn build_proto_file() -> io::Result<ProtoFile> {
-    il2cpp::ffi::il2cpp_gc_disable();
     let domain = Il2cppDomain::get();
     domain.attach_thread();
-    let type_cache = TypeCache::init(&domain);
-    let nap_proto_gen = domain.assembly_open("NapProtoGen.dll").image();
+    let (discovered, nap_proto_gen) = reflection::discover(&domain)?;
+    let type_cache = TypeCache::init(&domain, &discovered)?;
+    println!(
+        "protobuf discovery: MergeFrom={}, GetCmdId={}, messages={}",
+        discovered.merge_from_name,
+        discovered.get_cmd_id_name,
+        discovered.messages.len()
+    );
+    il2cpp::ffi::il2cpp_gc_disable();
 
     let mut minimal_info_map = BTreeMap::new();
-    for i in 0..nap_proto_gen.get_class_count() {
-        let proto_class = nap_proto_gen.get_class(i);
-        let Some(get_cmd_id) = proto_class.get_method(GET_CMD_ID, 0) else {
-            continue;
-        };
-
+    for binding in &discovered.messages {
+        let proto_class = Il2cppClass(binding.class as *const u8);
+        let get_cmd_id = Il2cppMethod(binding.get_cmd_id as *const u8);
         let proto_instance = Il2cppObject::new(&proto_class);
-        proto_class
-            .get_method(".ctor", 0)
-            .unwrap()
+        Il2cppMethod(binding.constructor as *const u8)
             .invoke::<usize>(&proto_instance, &[])
             .unwrap();
 
@@ -188,7 +183,11 @@ unsafe fn build_proto_file() -> io::Result<ProtoFile> {
 
         let mut message_info = MessageMinimalInfo::new(cmd_id);
 
-        let mut bruteforcer = Bruteforcer::new(&type_cache, proto_instance);
+        let mut bruteforcer = Bruteforcer::new(
+            &type_cache,
+            proto_instance,
+            Il2cppMethod(binding.merge_from as *const u8),
+        );
 
         // Pre-estimate number of fields for messages without oneof
         let estimated_field_count = (!proto_class
@@ -509,12 +508,12 @@ struct Bruteforcer<'tc> {
 }
 
 impl<'tc> Bruteforcer<'tc> {
-    pub fn new(type_cache: &'tc TypeCache, object: Il2cppObject) -> Self {
+    pub fn new(
+        type_cache: &'tc TypeCache,
+        object: Il2cppObject,
+        merge_from_method: Il2cppMethod,
+    ) -> Self {
         let tracked_values = TrackedValues::new(type_cache, &object);
-        let merge_from_method = object
-            .class()
-            .find_method(MERGE_FROM, &[CODED_INPUT_STREAM])
-            .expect("failed to find MergeFrom(CodedInputStream)");
 
         Self {
             object,
@@ -532,8 +531,11 @@ impl<'tc> Bruteforcer<'tc> {
         util::encode_varint(&mut buf, wire_tag);
         buf.extend(data);
 
+        let cache = self.tracked_values.type_cache;
+        let input_stream =
+            create_input_stream_cached(&cache.coded_input_stream, &cache.input_constructor, &buf)?;
         self.merge_from_method
-            .invoke::<Void>(&self.object, &[&create_input_stream(&buf)])?;
+            .invoke::<Void>(&self.object, &[&input_stream])?;
 
         let changed_offsets = self.tracked_values.detect_changes_and_update(&self.object);
         match changed_offsets.as_slice() {
@@ -578,27 +580,28 @@ impl<'tc> Bruteforcer<'tc> {
     }
 }
 
+/// Creates an input stream in the existing IL2CPP runtime. The standalone entry
+/// point needs only Protobuf.dll; the dump path uses the cached binding below.
 pub unsafe fn create_input_stream(buf: &[u8]) -> Il2cppObject {
-    let protobuf_lib = Il2cppDomain::get().assembly_open("Protobuf.dll").image();
+    let (class, constructor) = reflection::input_stream(&Il2cppDomain::get())
+        .expect("failed to discover CodedInputStream");
+    create_input_stream_cached(
+        &Il2cppClass(class as *const u8),
+        &Il2cppMethod(constructor as *const u8),
+        buf,
+    )
+    .expect("CodedInputStream constructor failed")
+}
 
-    let coded_input_stream = Il2cppObject::new(
-        &protobuf_lib
-            .get_class_by_name("", CODED_INPUT_STREAM)
-            .expect("failed to find CodedInputStream in Protobuf.dll"),
-    );
-
-    let constructor = coded_input_stream
-        .class()
-        .find_method(".ctor", &["System.Byte[]"])
-        .expect("failed to find CodedInputStream.ctor(byte[])");
-
+unsafe fn create_input_stream_cached(
+    class: &Il2cppClass,
+    constructor: &Il2cppMethod,
+    buf: &[u8],
+) -> Result<Il2cppObject, Il2cppException> {
+    let coded_input_stream = Il2cppObject::new(class);
     let byte_array_class = constructor.arg_type(0).to_class();
     let byte_array = Il2cppArray::new(&byte_array_class, buf.len());
     byte_array.as_mut_slice().copy_from_slice(buf);
-
-    constructor
-        .invoke::<Il2cppObject>(&coded_input_stream, &[&byte_array])
-        .unwrap();
-
-    coded_input_stream
+    constructor.invoke::<Void>(&coded_input_stream, &[&byte_array])?;
+    Ok(coded_input_stream)
 }

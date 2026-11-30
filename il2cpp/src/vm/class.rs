@@ -69,6 +69,8 @@ impl Il2cppClass {
     }
 
     pub fn interfaces(&self) -> &[Il2cppClass] {
+        self.init();
+
         unsafe {
             let mut count = 0;
             let interfaces = il2cpp_class_get_interfaces(self.0, &mut count);
@@ -91,6 +93,7 @@ impl Il2cppClass {
     }
 
     pub fn methods(&self) -> &[Il2cppMethod] {
+        self.init();
         self.init_methods();
 
         unsafe {
